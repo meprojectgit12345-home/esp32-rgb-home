@@ -13,6 +13,8 @@
 #include "config.h"
 #include "ota.h"
 
+// Оголошено вручну: #include <esp_crt_bundle.h> підтягує однойменний файл із WiFiClientSecure,
+// де цієї функції немає, і зайву бібліотеку разом з ним
 extern "C" esp_err_t esp_crt_bundle_attach(void* conf);
 
 #ifndef FW_BUILD
@@ -33,6 +35,9 @@ static bool lowTx;       // з якою потужністю Wi-Fi вдалос�
 static char ssid[33], pass[65];     // збережена мережа / те, що ввели на сторінці
 static volatile bool submitted;     // на сторінці натиснули «Під'єднати»
 static volatile uint32_t lastSeen;  // коли востаннє відкривали сторінку
+
+static WebPage homePage;      // головна сторінка пристрою (керування стрічкою)
+static WebRoutes addRoutes;  // додаткові адреси пристрою
 
 // ───────────────────────── Оновлення з GitHub ─────────────────────────
 
@@ -206,6 +211,7 @@ static esp_err_t sendPage(httpd_req_t* r, const String& note, bool form) {
          "<label><input type=checkbox onclick=\"f.p.type=this.checked?'text':'password'\">Показати пароль</label>"
          "<button class=go>Під’єднати</button></form>"
          "<p><a href=/scan>Оновити список мереж</a></p>";
+    if (homePage) h += "<p><a href=/led>Керувати без інтернету</a></p>";
   }
   h += FW_BUILD[0] ? "<small>Збірка " FW_BUILD "</small>" : "<small>Локальна збірка</small>";
   httpd_resp_set_type(r, "text/html; charset=utf-8");
@@ -213,7 +219,27 @@ static esp_err_t sendPage(httpd_req_t* r, const String& note, bool form) {
   return httpd_resp_send(r, h.c_str(), h.length());
 }
 
+// Запит прийшов через нашу точку доступу, а не з домашньої мережі?
+static bool viaAp(httpd_req_t* r) {
+  sockaddr_in6 a = {};
+  socklen_t n = sizeof a;
+  if (getsockname(httpd_req_to_sockfd(r), (sockaddr*)&a, &n)) return false;
+  uint32_t ip;
+  if (((sockaddr*)&a)->sa_family == AF_INET6) memcpy(&ip, (uint8_t*)&a.sin6_addr + 12, 4);
+  else memcpy(&ip, &((sockaddr_in*)&a)->sin_addr, 4);
+  return ip == htonl(0xC0A80401);  // 192.168.4.1
+}
+
+static esp_err_t notFound(httpd_req_t* r) {
+  httpd_resp_set_status(r, "404 Not Found");
+  return httpd_resp_sendstr(r, "Not found");
+}
+
+static esp_err_t onLed(httpd_req_t* r) { return homePage ? homePage(r) : notFound(r); }
+
 static esp_err_t onGet(httpd_req_t* r) {
+  // З домашньої мережі видно лише керування, навіть коли інтернету немає
+  if (!viaAp(r)) return r->uri[1] && r->uri[1] != '?' ? notFound(r) : onLed(r);
   bool scan = !strcmp(r->uri, "/scan");
   if (!scan && strcmp(r->uri, "/")) {  // телефон перевіряє інтернет: ведемо на сторінку, і вона відкриється сама
     httpd_resp_set_status(r, "302 Found");
@@ -231,6 +257,7 @@ static esp_err_t onGet(httpd_req_t* r) {
 }
 
 static esp_err_t onPost(httpd_req_t* r) {
+  if (!viaAp(r)) return notFound(r);
   char body[400], s[100] = "", p[200] = "";
   int n = 0, k;
   while (n < (int)sizeof body - 1 && n < (int)r->content_len &&
@@ -252,6 +279,24 @@ static esp_err_t onPost(httpd_req_t* r) {
                             "під’єднатися не вийшло: зайди ще раз і перевір пароль.", false);
   submitted = true;
   return e;
+}
+
+// Один веб-сервер на все: і керування, і налаштування Wi-Fi. Працює постійно.
+static void startWeb() {
+  httpd_handle_t web = nullptr;
+  httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+  cfg.uri_match_fn = httpd_uri_match_wildcard;
+  cfg.lru_purge_enable = true;
+  cfg.stack_size = 6144;
+  cfg.max_uri_handlers = 16;
+  if (httpd_start(&web, &cfg) != ESP_OK) {
+    LOG("web server FAILED");
+    return;
+  }
+  if (addRoutes) addRoutes(web);  // спершу адреси пристрою, решту ловить "/*"
+  webRoute(web, "/led", onLed);
+  webRoute(web, "/*", onGet);
+  webRoute(web, "/*", onPost, HTTP_POST);
 }
 
 // На будь-який DNS-запит відповідаємо «це 192.168.4.1». Повертає довжину відповіді, 0 = не відповідати.
@@ -289,6 +334,7 @@ static bool connectWifi() {
     for (int i = 0; i < 75; i++) {  // до 15 с
       delay(200);
       if (WiFi.status() == WL_CONNECTED) {
+        WiFi.setSleep(false);  // без затримок у керуванні
         LOG("connected, ip %s", WiFi.localIP().toString().c_str());
         return true;
       }
@@ -305,28 +351,11 @@ static void portal() {
     delay(100);
   }
   WiFi.scanNetworks();
-  WiFi.softAP(AP_NAME, AP_PASS);
+  bool up = WiFi.softAP(AP_NAME, AP_PASS);
   setTx(true);  // телефон поруч
-  LOG("no internet: join Wi-Fi \"%s\", open http://192.168.4.1", AP_NAME);
 
   submitted = false;
   lastSeen = millis();
-  httpd_handle_t web = nullptr;
-  httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-  cfg.uri_match_fn = httpd_uri_match_wildcard;
-  cfg.lru_purge_enable = true;
-  cfg.stack_size = 6144;
-  if (httpd_start(&web, &cfg) == ESP_OK) {
-    httpd_uri_t get = {}, post = {};
-    get.uri = post.uri = "/*";
-    get.method = HTTP_GET;
-    get.handler = onGet;
-    post.method = HTTP_POST;
-    post.handler = onPost;
-    httpd_register_uri_handler(web, &get);
-    httpd_register_uri_handler(web, &post);
-  }
-
   int dns = socket(AF_INET, SOCK_DGRAM, 0);
   sockaddr_in me = {}, from;
   me.sin_family = AF_INET;
@@ -336,7 +365,12 @@ static void portal() {
   setsockopt(dns, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
 
   uint8_t pkt[320];
+  uint32_t said = 0;
   while (!submitted) {
+    if (!said || millis() - said > 10000) {  // повторюємо, щоб було видно, коли б не відкрили монітор
+      said = millis();
+      LOG("no internet, access point \"%s\" %s, phones: %d, http://192.168.4.1", AP_NAME, up ? "is on" : "FAILED", WiFi.softAPgetStationNum());
+    }
     socklen_t fl = sizeof from;
     int n = recvfrom(dns, pkt, sizeof pkt - 16, 0, (sockaddr*)&from, &fl);
     if (n > 0) {
@@ -350,7 +384,6 @@ static void portal() {
   }
 
   if (submitted) delay(1500);  // щоб сторінка встигла дійти до телефона
-  if (web) httpd_stop(web);
   if (dns >= 0) close(dns);
   WiFi.softAPdisconnect(true);
   setTx(lowTx);
@@ -367,6 +400,7 @@ static void otaTask(void*) {
   WiFi.mode(WIFI_STA);
   wifi_config_t c;
   if (esp_wifi_get_config(WIFI_IF_STA, &c) == ESP_OK) strlcpy(ssid, (const char*)c.sta.ssid, sizeof ssid);
+  startWeb();
 
   for (int fails = 0;;) {
     bool wifi = connectWifi();
@@ -376,6 +410,7 @@ static void otaTask(void*) {
       for (int t = 0, lost = 0; t < OTA_EVERY_S && lost < 30; t++) {
         delay(1000);
         lost = WiFi.status() == WL_CONNECTED ? 0 : lost + 1;
+        if (t % 10 == 0) LOG("online via \"%s\", open http://%s", ssid, WiFi.localIP().toString().c_str());
       }
     } else if (wifi && ++fails < 3) {
       delay(10000);  // Wi-Fi є, сервер не відповів: ще дві спроби
@@ -388,7 +423,19 @@ static void otaTask(void*) {
   }
 }
 
-void otaBegin() {
+void otaKeepPortal() { lastSeen = millis(); }
+
+void webRoute(httpd_handle_t web, const char* uri, WebPage page, httpd_method_t method) {
+  httpd_uri_t u = {};
+  u.uri = uri;
+  u.method = method;
+  u.handler = page;
+  httpd_register_uri_handler(web, &u);
+}
+
+void otaBegin(WebPage home, WebRoutes routes) {
+  homePage = home;
+  addRoutes = routes;
   crashGuard();
   xTaskCreate(otaTask, "ota", 8192, nullptr, 1, nullptr);
 }
