@@ -1,0 +1,42 @@
+# Після кожного push збирає прошивку і кладе firmware.bin у гілку "firmware",
+# звідки її забирає плата.
+name: firmware
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'src/**'
+      - 'include/**'
+      - 'lib/**'
+      - 'platformio.ini'
+      - '.github/workflows/firmware.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: firmware
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: pip install platformio
+      - run: pio run -e c3
+      - name: Publish firmware.bin
+        run: |
+          mkdir out
+          cp .pio/build/c3/firmware.bin out/
+          cd out
+          git init -q -b firmware
+          git add firmware.bin
+          git -c user.name=github-actions -c user.email=github-actions@github.com \
+              commit -qm "build ${{ github.run_number }} (${GITHUB_SHA::7})"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" firmware
