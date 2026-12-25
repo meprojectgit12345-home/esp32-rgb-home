@@ -40,6 +40,17 @@ struct State {
   uint16_t speed  = 330;  // 10..1500, десяті частки пікселя за секунду (1..150 пкс/с)
 };
 static State st;
+
+// Кілька кольорів замість одного основного
+struct Palette {
+  uint8_t on    = 0;
+  uint8_t count = 10;
+  CRGB    c[10] = {0xff0000, 0xff6a00, 0xffc800, 0x7dff00, 0x00ff2f, 0x00e6e6, 0x1a5cff, 0x5a00ff, 0xff00c8, 0xffffff};
+};
+static Palette pal;            // міняє веб-сторінка
+static Palette now;            // копія на час одного кадру
+static int     W = 1;          // ширина вогника в пікселях у цьому кадрі
+static volatile bool refade;   // потрібен плавний перехід
 static volatile bool     unsaved;    // є незбережені зміни
 static volatile uint32_t changedAt;  // коли востаннє змінювали
 static volatile uint32_t offAt;      // коли вимкнутись (Unix-час), 0 = таймера немає
@@ -53,6 +64,9 @@ static void loadState() {
   size_t n = sizeof s;
   if (nvs_open("led", NVS_READONLY, &h) != ESP_OK) return;
   if (nvs_get_blob(h, "state2", &s, &n) == ESP_OK && n == sizeof s) st = s;
+  Palette c;
+  n = sizeof c;
+  if (nvs_get_blob(h, "colors", &c, &n) == ESP_OK && n == sizeof c && c.count >= 1 && c.count <= 10) pal = c;
   uint32_t off = 0;
   if (nvs_get_u32(h, "off", &off) == ESP_OK) offAt = off;
   nvs_close(h);
@@ -63,6 +77,8 @@ static void saveState() {
   State s = st;
   if (nvs_open("led", NVS_READWRITE, &h) != ESP_OK) return;
   nvs_set_blob(h, "state2", &s, sizeof s);
+  Palette c = pal;
+  nvs_set_blob(h, "colors", &c, sizeof c);
   nvs_set_u32(h, "off", offAt);
   nvs_commit(h);
   nvs_close(h);
@@ -83,14 +99,16 @@ static esp_err_t pageHome(httpd_req_t* r) {
 }
 
 static esp_err_t pageState(httpd_req_t* r) {
-  char b[320];
+  char b[420], colors[61] = "";
+  Palette c = pal;
+  for (int i = 0; i < c.count; i++) sprintf(colors + i * 6, "%02x%02x%02x", c.c[i].r, c.c[i].g, c.c[i].b);
   snprintf(b, sizeof b,
            "{\"power\":%s,\"color\":\"%02x%02x%02x\",\"bgcolor\":\"%02x%02x%02x\","
            "\"brightness\":%d,\"speed\":%d,\"width\":%d,\"mode\":%d,\"leds\":%d,"
-           "\"off\":%u,\"build\":\"%s\",\"repo\":\"%s\"}",
+           "\"multi\":%s,\"pal\":\"%s\",\"off\":%u,\"build\":\"%s\",\"repo\":\"%s\"}",
            st.power ? "true" : "false", st.color.r, st.color.g, st.color.b, st.bg.r, st.bg.g, st.bg.b,
            st.bright, st.speed, st.width, st.mode, NUM_LEDS,
-           (unsigned)offAt, FW_BUILD, OTA_REPO);
+           c.on ? "true" : "false", colors, (unsigned)offAt, FW_BUILD, OTA_REPO);
   httpd_resp_set_type(r, "application/json");
   httpd_resp_set_hdr(r, "Cache-Control", "no-store");
   return httpd_resp_sendstr(r, b);
@@ -99,6 +117,21 @@ static esp_err_t pageState(httpd_req_t* r) {
 static CRGB hexColor(const char* s) {
   long n = strtol(s, nullptr, 16);
   return CRGB((n >> 16) & 0xFF, (n >> 8) & 0xFF, n & 0xFF);
+}
+
+// Кольори змійки одним рядком: по 6 символів на колір
+static void setColors(const char* hex) {
+  Palette c = pal;
+  int n = min((int)strlen(hex) / 6, 10);
+  if (!n) return;
+  for (int i = 0; i < n; i++) {
+    char one[7] = "";
+    memcpy(one, hex + i * 6, 6);
+    c.c[i] = hexColor(one);
+  }
+  if (c.on && n != c.count) refade = true;
+  c.count = n;
+  pal = c;
 }
 
 static bool clockOk() { return time(nullptr) > 1700000000; }
@@ -114,7 +147,7 @@ static void setTimer(uint32_t phoneNow, uint32_t phoneOff) {
 }
 
 static esp_err_t pageSet(httpd_req_t* r) {
-  char q[200] = "", v[12];
+  char q[280] = "", v[12], colors[64];
   httpd_req_get_url_query_str(r, q, sizeof q);
   auto has = [&](const char* key) { return httpd_query_key_value(q, key, v, sizeof v) == ESP_OK && v[0]; };
   auto num = [&](int lo, int hi) { return constrain(atoi(v), lo, hi); };
@@ -129,6 +162,11 @@ static esp_err_t pageSet(httpd_req_t* r) {
   if (has("color"))   st.color  = hexColor(v);
   if (has("bgcolor")) st.bg     = hexColor(v);
   if (has("mode"))    st.mode   = num(0, 6);
+  if (httpd_query_key_value(q, "pal", colors, sizeof colors) == ESP_OK) setColors(colors);
+  if (has("multi")) {
+    pal.on = atoi(v) == 1;
+    refade = true;
+  }
   if (has("now")) {
     uint32_t phone = strtoul(v, nullptr, 10);
     if (has("off")) setTimer(phone, strtoul(v, nullptr, 10));
@@ -140,6 +178,7 @@ static esp_err_t pageSet(httpd_req_t* r) {
 
 static esp_err_t pageReset(httpd_req_t* r) {
   st = State();
+  pal = Palette();
   offAt = 0;
   changed();
   return httpd_resp_sendstr(r, "OK");
@@ -203,30 +242,48 @@ static int flameWidth() {
   return max(1, (NUM_LEDS * st.width + 100) / 200);
 }
 
-static void modeSolid() {
-  fill_solid(leds, NUM_LEDS, st.color);
-  show();
-  if (millis() - fadeAt > FADE_MS) delay(45);
+// Основний колір пікселя: один на всіх або кольори змійки смугами по W пікселів
+static CRGB mainColor(int i) {
+  return now.on ? now.c[(i / W) % now.count] : st.color;
 }
 
-static void modeRainbow() {
-  static uint8_t hue = 0;
-  hue += steps(7);  // сусідні пікселі відрізняються на 7 відтінків
-  fill_rainbow(leds, NUM_LEDS, hue, 7);
+static void modeSolid() {
+  for (int i = 0; i < NUM_LEDS; i++) leds[i] = mainColor(i);
   show();
+  if (millis() - fadeAt > FADE_MS) delay(45);
 }
 
 // Рух рахується в 1/256 пікселя, тому на малій швидкості вогник перетікає, а не стрибає
 static const int SUB = 256;
 
+// У веселці 8 кольорів, кожен завширшки W пікселів
+static void modeRainbow() {
+  static int pos = 0;
+  pos = (pos + steps(SUB)) % (8 * W * SUB);
+  for (int i = 0; i < NUM_LEDS; i++) leds[i] = CHSV((i * SUB + pos) * 32 / W / SUB, 240, 255);
+  show();
+}
+
+// Довжина вогника: один колір або всі кольори змійки підряд, але не довше за стрічку.
+// each - скільки пікселів припадає на колір
+static int snakeLength(int& each) {
+  int n = now.on ? now.count : 1;
+  each = max(1, min(W, NUM_LEDS / n));
+  return min(n * each, NUM_LEDS);
+}
+
 static void modeRunning() {
   static int pos = 0;
   pos = (pos + steps(SUB)) % (NUM_LEDS * SUB);
-  int p = pos / SUB, f = pos % SUB, w = flameWidth();
+  int p = pos / SUB, f = pos % SUB, each, len = snakeLength(each);
+  bool ring = len == NUM_LEDS;  // змійка на всю стрічку: хвіст торкається голови
+  auto at = [&](int k) {        // колір на відстані k від хвоста, перший вибраний колір у голові
+    if (ring) k = (k + len) % len;
+    if (k < 0 || k >= len) return st.bg;
+    return now.on ? now.c[(len - 1 - k) / each] : st.color;
+  };
   fill_solid(leds, NUM_LEDS, st.bg);
-  leds[p] = blend(st.bg, st.color, 255 - f);           // задній край гасне
-  for (int i = 1; i < w; i++) leds[(p + i) % NUM_LEDS] = st.color;
-  leds[(p + w) % NUM_LEDS] = blend(st.bg, st.color, f);  // передній розгоряється
+  for (int k = 0; k < len + (ring ? 0 : 1); k++) leds[(p + k) % NUM_LEDS] = blend(at(k), at(k - 1), f);
   show();
 }
 
@@ -235,9 +292,10 @@ static void modeBreathing() {
   bri += dir * steps(3);
   if (bri >= 250) { bri = 250; dir = -1; }
   if (bri <= 0)   { bri = 0;   dir = 1; }
-  CRGB c = st.color;
-  c.nscale8(bri);
-  fill_solid(leds, NUM_LEDS, c);
+  for (int i = 0; i < NUM_LEDS; i++) {
+    leds[i] = mainColor(i);
+    leds[i].nscale8(bri);
+  }
   show();
 }
 
@@ -267,7 +325,7 @@ static void modeFire() {
   CRGB bg(scale8(st.bg.r, st.bright), scale8(st.bg.g, st.bright), scale8(st.bg.b, st.bright));
   for (int i = 0; i < NUM_LEDS; i++) {
     // Колір: від фону до основного, з теплим відблиском на піках
-    CRGB c = blend(bg, st.color, level[i]);
+    CRGB c = blend(bg, mainColor(i), level[i]);
     if (level[i] > 170) {
       uint8_t hot = (level[i] - 170) * 255 / 85;
       nblend(c, CRGB(255, 210, 130), hot / 4);
@@ -277,8 +335,7 @@ static void modeFire() {
   show();
 }
 
-static CRGB cometColor(uint8_t bri) {
-  CRGB c = st.color;
+static CRGB cometColor(CRGB c, uint8_t bri) {
   c.nscale8(bri);
   return blend(st.bg, c, bri);
 }
@@ -286,11 +343,12 @@ static CRGB cometColor(uint8_t bri) {
 static void modeComet() {
   static int pos = 0;
   pos = (pos + steps(SUB)) % (NUM_LEDS * SUB);
-  int p = pos / SUB, f = pos % SUB, trail = flameWidth() * SUB;
+  int p = pos / SUB, f = pos % SUB, each, len = snakeLength(each), trail = len * SUB;
+  auto at = [&](int k) { return now.on ? now.c[min(k, len - 1) / each] : st.color; };  // k від голови
   fill_solid(leds, NUM_LEDS, st.bg);
-  leds[(p + 1) % NUM_LEDS] = cometColor(f);  // голова плавно заходить на наступний піксель
-  for (int d = f, i = p; d < trail; d += SUB, i--)
-    leds[(i + NUM_LEDS) % NUM_LEDS] = cometColor(255 - d * 255 / trail);
+  leds[(p + 1) % NUM_LEDS] = cometColor(at(0), f);  // голова плавно заходить на наступний піксель
+  for (int d = f, k = 0; d < trail && k < NUM_LEDS - 1; d += SUB, k++)
+    leds[(p - k + NUM_LEDS) % NUM_LEDS] = cometColor(blend(at(k), at(k + 1), f), 255 - d * 255 / trail);
   show();
 }
 
@@ -298,7 +356,7 @@ static void modeFlicker() {
   if (steps(1))
     for (int i = 0; i < NUM_LEDS; i++) level[i] = random8(80, 255);
   for (int i = 0; i < NUM_LEDS; i++) {
-    leds[i] = st.color;
+    leds[i] = mainColor(i);
     leds[i].nscale8(level[i]);
   }
   show();
@@ -360,10 +418,14 @@ void loop() {
 
   // Змінився режим або живлення: плавний перехід
   int want = st.power ? st.mode : -1;
-  if (want != shown) {
+  if (want != shown || refade) {
     shown = want;
+    refade = false;
     startFade();
   }
+
+  now = pal;
+  W = flameWidth();
 
   if (shown < 0 || !st.bright) {  // яскравість 0 = справді темно, у будь-якому режимі
     fill_solid(leds, NUM_LEDS, CRGB::Black);
@@ -443,6 +505,14 @@ const char LED_PAGE[] = R"rawliteral(<!DOCTYPE html>
     input[type="color"]::-webkit-color-swatch{border:2px solid rgba(255,255,255,.15);border-radius:50%;}
     .bg-label{font-size:12px;color:var(--sub);}
 
+    .snake{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-top:14px;}
+    .snake.off{opacity:.35;pointer-events:none;}
+    .snake div{position:relative;height:44px;}
+    .snake input{width:100%;height:44px;border-radius:12px;padding:0;}
+    .snake input::-webkit-color-swatch{border-radius:12px;}
+    .snake input::-moz-color-swatch{border-radius:12px;border:2px solid rgba(255,255,255,.15);}
+    .snake .del{position:absolute;top:-7px;right:-7px;width:24px;height:24px;border:none;border-radius:50%;background:#3a2530;color:#fff;font-size:14px;line-height:1;cursor:pointer;padding:0;}
+    .snake .add{height:44px;border:1px dashed rgba(255,255,255,.3);border-radius:12px;background:none;color:#fff;font-size:22px;cursor:pointer;}
     .presets-title{font-size:11px;color:var(--sub);font-weight:700;margin:15px 0 9px;}
     .presets{display:flex;gap:10px;justify-content:space-between;flex-wrap:wrap;}
     .preset{width:32px;height:32px;border-radius:50%;cursor:pointer;box-shadow:0 0 8px rgba(0,0,0,.6), inset 0 0 0 1px rgba(255,255,255,.2);
@@ -538,6 +608,22 @@ const char LED_PAGE[] = R"rawliteral(<!DOCTYPE html>
   </div>
 
   <div class="section">
+    <div class="title">Змійка кольорів</div>
+    <div class="power-container">
+      <div>
+        <span class="power-label">Кілька кольорів замість одного</span>
+        <span class="power-sub">До 10 кольорів, перший у голові змійки</span>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="multiToggle" onchange="sendParam('multi', this.checked ? 1 : 0);showSnake()">
+        <span class="toggle-slider"></span>
+      </label>
+    </div>
+    <div class="snake" id="snake"></div>
+    <div class="note">Натисни на колір, щоб змінити. «+» додає колір, вибраний на колі. Ширина кожного = «Ширина вогника».</div>
+  </div>
+
+  <div class="section">
     <div class="title">Параметри стрічки</div>
     <div class="slider-group">
       <div class="slider-label"><span>Яскравість (0–255)</span><span id="brightVal">40</span></div>
@@ -627,6 +713,34 @@ function showSliders(){
   el('brightVal').innerText = brightOf(el('brightSlider').value);
   el('speedVal').innerText  = v<10 ? v.toFixed(1) : Math.round(v);
   el('widthVal').innerText  = w+'%' + (ledCount ? ' · '+Math.max(1, Math.floor((ledCount*w+100)/200))+' пкс' : '');
+}
+
+// ---- змійка кольорів ----
+let snake = [];
+const sendSnake = () => sendParam('pal', snake.join(''));
+function showSnake(){
+  const box = el('snake');
+  box.className = 'snake' + (el('multiToggle').checked ? '' : ' off');
+  box.innerHTML = '';
+  snake.forEach((c,i)=>{
+    const d = document.createElement('div'), pick = document.createElement('input');
+    pick.type = 'color'; pick.value = '#'+c; pick.setAttribute('aria-label', 'Колір '+(i+1));
+    pick.oninput = () => { snake[i] = pick.value.slice(1); sendSnake(); };
+    d.appendChild(pick);
+    if(snake.length>1){
+      const x = document.createElement('button');
+      x.className = 'del'; x.textContent = '×'; x.setAttribute('aria-label', 'Прибрати колір '+(i+1));
+      x.onclick = () => { snake.splice(i,1); sendSnake(); showSnake(); };
+      d.appendChild(x);
+    }
+    box.appendChild(d);
+  });
+  if(snake.length<10){
+    const a = document.createElement('button');
+    a.className = 'add'; a.textContent = '+'; a.setAttribute('aria-label', 'Додати колір');
+    a.onclick = () => { snake.push(curHex); sendSnake(); showSnake(); };
+    box.appendChild(a);
+  }
 }
 
 // ---- таймер ----
@@ -894,6 +1008,9 @@ async function loadState(){
   build = st.build; repo = st.repo;
   showBuild();
   showSleep(st.off);
+  el('multiToggle').checked = st.multi;
+  snake = st.pal.match(/.{6}/g);
+  showSnake();
 }
 
 function initInterface(){
