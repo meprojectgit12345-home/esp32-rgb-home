@@ -7,7 +7,7 @@
 #define OTA_URL "https://raw.githubusercontent.com/" OTA_REPO "/firmware/firmware.bin"
 
 // Як часто перевіряти оновлення, секунд
-#define OTA_EVERY_S 600
+#define OTA_EVERY_S 60
 
 // Точка доступу, яка з'являється, коли немає інтернету
 #define AP_NAME "ESP32-Setup"
