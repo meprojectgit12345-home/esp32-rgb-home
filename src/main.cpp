@@ -8,7 +8,7 @@
 
 // ==================== СТРІЧКА (WS2812B, GRB) ====================
 #define LED_PIN  3    // пін даних
-#define NUM_LEDS 300  // кількість світлодіодів
+#define NUM_LEDS 250  // кількість світлодіодів
 
 static CRGB leds[NUM_LEDS];
 
