@@ -4,12 +4,11 @@
 
 #include "led_page.h"
 #include "ota.h"
+#include "strip.h"
 
-// ==================== СТРІЧКА ====================
-#define LED_PIN     3        // пін даних
-#define NUM_LEDS    400      // кількість світлодіодів
-#define LED_TYPE    WS2812B
-#define COLOR_ORDER GRB
+// ==================== СТРІЧКА (WS2812B, GRB) ====================
+#define LED_PIN  3    // пін даних
+#define NUM_LEDS 400  // кількість світлодіодів
 
 static CRGB leds[NUM_LEDS];
 
@@ -109,16 +108,20 @@ static void addRoutes(httpd_handle_t web) {
 }
 
 // ==================== ЕФЕКТИ ====================
+static void show() {
+  stripShow(leds, st.mode == 4 ? 255 : st.bright);  // вогонь сам керує яскравістю
+}
+
 static void modeSolid() {
   fill_solid(leds, NUM_LEDS, st.color);
-  FastLED.show();
+  show();
   delay(50);
 }
 
 static void modeRainbow() {
   static uint8_t hue = 0;
   fill_rainbow(leds, NUM_LEDS, hue++, 7);
-  FastLED.show();
+  show();
   delay(st.speed);
 }
 
@@ -127,7 +130,7 @@ static void modeRunning() {
   fill_solid(leds, NUM_LEDS, st.bg);
   for (int i = 0; i < st.width; i++) leds[(pos + i) % NUM_LEDS] = st.color;
   pos = (pos + 1) % NUM_LEDS;
-  FastLED.show();
+  show();
   delay(st.speed);
 }
 
@@ -139,7 +142,7 @@ static void modeBreathing() {
   CRGB c = st.color;
   c.nscale8(bri);
   fill_solid(leds, NUM_LEDS, c);
-  FastLED.show();
+  show();
   delay(st.speed);
 }
 
@@ -173,7 +176,7 @@ static void modeFire() {
     }
     leds[i] = c;
   }
-  FastLED.show();
+  show();
   delay(st.speed);
 }
 
@@ -188,7 +191,7 @@ static void modeComet() {
     leds[(pos - i + NUM_LEDS) % NUM_LEDS] = blend(st.bg, c, bri);
   }
   pos = (pos + 1) % NUM_LEDS;
-  FastLED.show();
+  show();
   delay(st.speed);
 }
 
@@ -197,7 +200,7 @@ static void modeFlicker() {
     leds[i] = st.color;
     leds[i].nscale8(random8(80, 255));
   }
-  FastLED.show();
+  show();
   delay(st.speed);
 }
 
@@ -211,8 +214,7 @@ void setup() {
   loadState();
   otaBegin(pageHome, addRoutes);  // Wi-Fi, веб-сервер і оновлення з GitHub, усе у фоні
 
-  FastLED.addLeds<LED_TYPE, LED_PIN, COLOR_ORDER>(leds, NUM_LEDS);
-  FastLED.clear(true);
+  if (!stripBegin(LED_PIN, NUM_LEDS)) Serial.println("[led] strip FAILED");
 }
 
 void loop() {
@@ -223,12 +225,12 @@ void loop() {
   }
 
   if (!st.power) {
-    FastLED.clear(true);
+    fill_solid(leds, NUM_LEDS, CRGB::Black);
+    show();
     delay(50);
     return;
   }
 
-  FastLED.setBrightness(st.mode == 4 ? 255 : st.bright);  // вогонь сам керує яскравістю
   switch (st.mode) {
     case 0: modeSolid();     break;
     case 1: modeRainbow();   break;
