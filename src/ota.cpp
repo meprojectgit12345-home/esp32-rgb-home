@@ -2,7 +2,6 @@
 // Замість важких WebServer / HTTPClient / Update тут рідні функції ESP-IDF.
 #include <Arduino.h>
 #include <WiFi.h>
-#include <esp_crt_bundle.h>
 #include <esp_http_client.h>
 #include <esp_http_server.h>
 #include <esp_ota_ops.h>
@@ -13,6 +12,8 @@
 
 #include "config.h"
 #include "ota.h"
+
+extern "C" esp_err_t esp_crt_bundle_attach(void* conf);
 
 #ifndef FW_BUILD
 #define FW_BUILD ""
